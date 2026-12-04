@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -13,6 +15,32 @@ from lassy.audit import AuditLog
 from lassy.executor import JobExecutor
 from lassy.protocol import JobEnvelope, JobResult
 from lassy.workspaces import WorkspaceRegistry
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def validate_control_url(
+    control_url: str, allowed_https_hosts: Collection[str] | None = None
+) -> str:
+    """Return the URL if the bearer secret may be sent to it, else raise."""
+    try:
+        parts = urlsplit(control_url)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError on a malformed port
+    except ValueError as exc:
+        raise ValueError("control URL is not valid") from exc
+    if parts.username is not None or parts.password is not None or not hostname:
+        raise ValueError("control URL must not contain credentials and needs a host")
+    if parts.scheme == "https":
+        if allowed_https_hosts is not None and hostname not in {
+            h.lower() for h in allowed_https_hosts
+        }:
+            raise ValueError("control URL host is not in the allowed HTTPS hosts")
+        return control_url
+    if parts.scheme == "http" and hostname in _LOOPBACK_HOSTS:
+        return control_url
+    raise ValueError("control URL must use HTTPS or loopback HTTP")
 
 
 class Runner:
@@ -25,11 +53,9 @@ class Runner:
         workspace_config: Path,
         data_dir: Path,
         client: httpx.Client | None = None,
+        allowed_https_hosts: Collection[str] | None = None,
     ) -> None:
-        if not control_url.startswith("https://") and not control_url.startswith(
-            "http://127.0.0.1"
-        ):
-            raise ValueError("control URL must use HTTPS or loopback HTTP")
+        validate_control_url(control_url, allowed_https_hosts)
         self.control_url = control_url.rstrip("/")
         self.runner_id = runner_id
         self.secret = secret

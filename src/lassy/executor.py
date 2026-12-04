@@ -15,6 +15,32 @@ from lassy.workspaces import WorkspaceRegistry
 
 MAX_OUTPUT_BYTES = 32_000
 
+# Child processes run repo code or a model, so they get an allowlisted
+# environment instead of a copy of ours. Anything starting with LASSY_
+# (including LASSY_RUNNER_SECRET) is never forwarded.
+_ENV_ALLOW = frozenset(
+    {
+        "PATH", "HOME", "USER", "USERNAME", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+        "TMPDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    }
+)
+_ENV_ALLOW_PREFIXES = ("UV_", "XDG_")
+
+
+def child_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal environment for child processes, with no LASSY_* values."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("LASSY_")
+        and (key.upper() in _ENV_ALLOW or key.upper().startswith(_ENV_ALLOW_PREFIXES))
+    }
+    if extra:
+        env.update(extra)
+    return env
+
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -51,8 +77,7 @@ class JobExecutor:
         if job.kind == "opencode_review":
             if self.opencode is None:
                 raise RuntimeError("OpenCode is not installed")
-            env = {
-                **os.environ,
+            env = child_environment() | {
                 "OPENCODE_DISABLE_AUTOUPDATE": "true",
                 "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
                 "OPENCODE_PERMISSION": json.dumps(
@@ -92,7 +117,7 @@ class JobExecutor:
         completed = subprocess.run(
             command,
             cwd=cwd,
-            env=env,
+            env=child_environment() if env is None else env,
             shell=False,
             capture_output=True,
             text=True,
