@@ -193,3 +193,63 @@ def test_resolved_config_type_returned(repo_root: Path) -> None:
     config = load_config(repo_root, "windows-gpu-host", {})
     assert isinstance(config, ResolvedConfig)
     assert config.profile == "windows-gpu-host"
+
+
+# --- Profile name and path containment tests ---
+
+
+@pytest.mark.parametrize(
+    "bad_profile",
+    ["../x", "../defaults", "foo/bar", r"foo\bar"],
+)
+def test_profile_path_traversal_rejected(repo_root: Path, bad_profile: str) -> None:
+    with pytest.raises(ValueError):
+        load_config(repo_root, bad_profile, {})
+
+
+def test_profile_path_traversal_existing_file_rejected(repo_root: Path) -> None:
+    outside = repo_root / "config" / "outside.yaml"
+    outside.write_text("inference:\n  mode: local\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_config(repo_root, "../outside", {})
+
+
+def test_profile_absolute_path_rejected(repo_root: Path) -> None:
+    with pytest.raises(ValueError):
+        load_config(repo_root, "/etc/passwd", {})
+
+
+def test_profile_absolute_path_existing_file_rejected(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("inference:\n  mode: local\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_config(repo_root, str(outside.with_suffix("")), {})
+
+
+@pytest.mark.parametrize(
+    "bad_profile",
+    [
+        "",
+        ".",
+        "..",
+        "-bad",
+        "_bad",
+        "Windows-Client",
+        "windows-client\n",
+        "bad.name",
+    ],
+)
+def test_profile_invalid_characters_rejected(repo_root: Path, bad_profile: str) -> None:
+    with pytest.raises(ValueError):
+        load_config(repo_root, bad_profile, {})
+
+
+def test_profile_symlink_escape_rejected(repo_root: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("inference:\n  mode: local\n", encoding="utf-8")
+    symlink_path = repo_root / "config" / "profiles" / "symlink-escape.yaml"
+    symlink_path.symlink_to(outside)
+    with pytest.raises(ValueError):
+        load_config(repo_root, "symlink-escape", {})

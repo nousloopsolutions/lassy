@@ -8,6 +8,7 @@ applies supported environment-variable overrides, returning an immutable
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal, Mapping
 from urllib.parse import urlparse
@@ -16,6 +17,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 class EndpointConfig(BaseModel):
@@ -179,10 +181,20 @@ def load_config(
 
     Raises:
         FileNotFoundError: If the profile YAML does not exist.
-        ValueError: If validation fails (e.g. non-loopback Ollama bind).
+        ValueError: If validation fails (e.g. invalid profile name/path or
+            non-loopback Ollama bind).
     """
+    if not _PROFILE_NAME_RE.fullmatch(profile):
+        raise ValueError(
+            f"Invalid profile name {profile!r}; must match ^[a-z0-9][a-z0-9_-]*$"
+        )
     defaults_path = repo_root / "config" / "defaults.yaml"
-    profile_path = repo_root / "config" / "profiles" / f"{profile}.yaml"
+    profiles_dir = (repo_root / "config" / "profiles").resolve()
+    profile_path = (profiles_dir / f"{profile}.yaml").resolve()
+    if not profile_path.is_relative_to(profiles_dir) or profile_path == profiles_dir:
+        raise ValueError(
+            f"Profile path must stay under config/profiles: {profile!r}"
+        )
     if not profile_path.exists():
         raise FileNotFoundError(f"Profile not found: {profile}")
     with open(defaults_path) as f:
