@@ -28,6 +28,8 @@ def _build_runner(control_url: str, runner_id: str, workspace_config: Path, data
             raise typer.BadParameter(
                 "runner credential is not initialized; run runner-secret-set"
             ) from exc
+        except OSError as exc:
+            raise typer.BadParameter(f"failed to read runner credential: {exc}") from exc
     return Runner(
         control_url=control_url,
         runner_id=runner_id,
@@ -84,7 +86,10 @@ def runner_secret_set(
         second = getpass("Confirm runner secret: ")
         if first != second:
             raise typer.BadParameter("runner secret confirmation does not match")
-    secret_fingerprint = RunnerSecretStore(data_dir).set(first)
+    try:
+        secret_fingerprint = RunnerSecretStore(data_dir).set(first)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"failed to store runner credential: {exc}") from exc
     typer.echo(f"credential stored (fingerprint {secret_fingerprint})")
 
 
@@ -93,7 +98,10 @@ def runner_secret_status(data_dir: Path = typer.Option(..., file_okay=False)) ->
     """Show whether a DPAPI-protected runner credential exists."""
     from lassy.secret_store import RunnerSecretStore
 
-    secret_fingerprint = RunnerSecretStore(data_dir).fingerprint()
+    try:
+        secret_fingerprint = RunnerSecretStore(data_dir).fingerprint()
+    except OSError as exc:
+        raise typer.BadParameter(f"failed to read runner credential: {exc}") from exc
     typer.echo(
         f"credential present (fingerprint {secret_fingerprint})"
         if secret_fingerprint
