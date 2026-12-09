@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import subprocess
 from ctypes import wintypes
 from pathlib import Path
 
@@ -27,8 +28,12 @@ class RunnerSecretStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
         temp.write_bytes(encrypted)
-        os.chmod(temp, 0o600)
-        temp.replace(self.path)
+        try:
+            _restrict_file_permissions(temp)
+            temp.replace(self.path)
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
         return fingerprint(secret)
 
     def get(self) -> str:
@@ -44,6 +49,32 @@ class RunnerSecretStore:
 
 def fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    username = os.environ.get("USERNAME", "").strip()
+    if not username:
+        raise OSError("USERNAME environment variable is required to set Windows file ACLs")
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    principal = f"{domain}\\{username}" if domain else username
+    result = subprocess.run(
+        [
+            "icacls",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"{principal}:(F)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise OSError(f"icacls failed with exit code {result.returncode}: {detail}")
 
 
 def _protect(value: bytes) -> bytes:
@@ -69,6 +100,18 @@ def _crypt_protect(value: bytes) -> bytes:
     destination = DataBlob()
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(DataBlob),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(DataBlob),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
     if not crypt32.CryptProtectData(
         ctypes.byref(source),
         "LASSY runner credential",
@@ -91,6 +134,18 @@ def _crypt_unprotect(value: bytes) -> bytes:
     destination = DataBlob()
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(DataBlob),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(DataBlob),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
     if not crypt32.CryptUnprotectData(
         ctypes.byref(source),
         None,
