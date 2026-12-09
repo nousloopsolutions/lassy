@@ -78,7 +78,18 @@ export class LassyJobQueue extends DurableObject<Env> {
         return this.create(await readJson(request));
       }
       if (request.method === "GET" && url.pathname === "/jobs") {
-        const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 20), 1), 50);
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 20;
+        if (rawLimit !== null) {
+          if (!/^\d+$/.test(rawLimit)) {
+            return json({ error: "invalid_limit" }, 400);
+          }
+          const parsed = Number(rawLimit);
+          if (!Number.isSafeInteger(parsed) || parsed < 1) {
+            return json({ error: "invalid_limit" }, 400);
+          }
+          limit = Math.min(parsed, 50);
+        }
         const rows = this.ctx.storage.sql
           .exec<JobRow>("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", limit)
           .toArray();
@@ -178,16 +189,35 @@ export class LassyJobQueue extends DurableObject<Env> {
     if (!new Set(["succeeded", "failed", "rejected"]).has(status)) {
       return json({ error: "invalid_result_status" }, 400);
     }
+    const attempt = body.attempt;
+    if (
+      attempt !== undefined &&
+      (typeof attempt !== "number" || !Number.isInteger(attempt) || attempt < 1)
+    ) {
+      return json({ error: "invalid_attempt" }, 400);
+    }
     const existing = this.ctx.storage.sql
       .exec<JobRow>("SELECT * FROM jobs WHERE id = ?", jobId)
       .toArray()[0];
     if (!existing) return json({ error: "job_not_found" }, 404);
     if (existing.runner_id !== runnerId) return json({ error: "runner_mismatch" }, 403);
     if (["succeeded", "failed", "rejected"].includes(existing.status)) {
+      if (attempt !== undefined && attempt !== existing.attempts) {
+        return json(
+          { error: "stale_attempt", expected_attempt: existing.attempts, got_attempt: attempt },
+          409,
+        );
+      }
       return json({ ok: true, duplicate: true });
     }
     if (existing.status !== "running") {
       return json({ error: "job_not_running", status: existing.status }, 409);
+    }
+    if (attempt !== undefined && attempt !== existing.attempts) {
+      return json(
+        { error: "stale_attempt", expected_attempt: existing.attempts, got_attempt: attempt },
+        409,
+      );
     }
     const output = String(body.output ?? "").slice(0, 32_000);
     const exitCode = typeof body.exit_code === "number" ? body.exit_code : null;
@@ -199,9 +229,10 @@ export class LassyJobQueue extends DurableObject<Env> {
         : existing.kind === "opencode_review"
           ? "result_captured"
           : "mechanically_verified";
-    this.ctx.storage.sql.exec(
+    const updated = this.ctx.storage.sql.exec(
       `UPDATE jobs SET status = ?, finished_at = ?, exit_code = ?, output = ?,
-       output_truncated = ?, evidence_sha256 = ?, verification_status = ? WHERE id = ?`,
+       output_truncated = ?, evidence_sha256 = ?, verification_status = ?
+       WHERE id = ? AND status = 'running' AND attempts = ?`,
       status,
       finishedAt,
       exitCode,
@@ -210,7 +241,11 @@ export class LassyJobQueue extends DurableObject<Env> {
       evidenceSha256,
       verificationStatus,
       jobId,
+      existing.attempts,
     );
+    if (updated.rowsWritten === 0) {
+      return json({ error: "stale_attempt" }, 409);
+    }
     return json({ ok: true });
   }
 
