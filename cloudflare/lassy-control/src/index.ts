@@ -268,6 +268,7 @@ export default {
           }),
         );
         if (response.status === 204) return response;
+        if (!response.ok) return response;
         const row = (await response.json()) as JobRow;
         const issuedAt = isoMicros(new Date());
         const expiresAt = isoMicros(new Date(Date.now() + 5 * 60_000));
