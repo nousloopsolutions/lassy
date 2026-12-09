@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from lassy.audit import AuditLog
 from lassy.executor import JobExecutor
 from lassy.protocol import JobEnvelope, JobResult
 from lassy.workspaces import WorkspaceRegistry
+
+_MAX_SEEN_JOBS = 999
 
 
 class Runner:
@@ -108,15 +111,22 @@ class Runner:
             if not worked:
                 time.sleep(poll_seconds)
 
-    def _seen(self) -> set[str]:
+    def _seen_ordered(self) -> OrderedDict[str, None]:
         if not self.seen_path.exists():
-            return set()
-        return set(json.loads(self.seen_path.read_text(encoding="utf-8")))
+            return OrderedDict()
+        raw = json.loads(self.seen_path.read_text(encoding="utf-8"))
+        return OrderedDict.fromkeys(str(item) for item in raw)
+
+    def _seen(self) -> set[str]:
+        return set(self._seen_ordered())
 
     def _remember(self, job_id: str) -> None:
-        seen = list(self._seen())[-999:]
-        seen.append(job_id)
-        self._write_json_atomic(self.seen_path, seen)
+        seen = self._seen_ordered()
+        seen.pop(job_id, None)
+        seen[job_id] = None
+        while len(seen) > _MAX_SEEN_JOBS:
+            seen.popitem(last=False)
+        self._write_json_atomic(self.seen_path, list(seen.keys()))
 
     @staticmethod
     def _write_json_atomic(path: Path, value: object) -> None:

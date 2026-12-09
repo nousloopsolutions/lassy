@@ -71,3 +71,39 @@ def test_pending_result_is_retried_before_claiming(tmp_path: Path) -> None:
     assert runner.run_once() is True
     assert paths == ["/runner/result"]
     assert not runner.pending_result_path.exists()
+
+
+def test_remember_keeps_newest_999_ids_and_evicts_oldest(tmp_path: Path) -> None:
+    runner = _runner(tmp_path, httpx.MockTransport(lambda _request: httpx.Response(204)))
+
+    for index in range(1200):
+        runner._remember(f"job-{index:04d}")
+
+    expected = {f"job-{index:04d}" for index in range(201, 1200)}
+    evicted = {f"job-{index:04d}" for index in range(201)}
+    seen = runner._seen()
+
+    assert len(seen) == 999
+    assert seen == expected
+    assert seen.isdisjoint(evicted)
+    persisted = json.loads(runner.seen_path.read_text(encoding="utf-8"))
+    assert persisted == [f"job-{index:04d}" for index in range(201, 1200)]
+
+
+def test_run_once_rejects_replayed_job_id(tmp_path: Path) -> None:
+    replayed_job = _health_job()
+    results: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/runner/claim":
+            return httpx.Response(200, json=replayed_job)
+        results.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    runner = _runner(tmp_path, httpx.MockTransport(handle))
+
+    assert runner.run_once() is True
+    assert runner.run_once() is True
+    assert results[0]["status"] == "succeeded"
+    assert results[1]["status"] == "rejected"
+    assert "job replay detected" in str(results[1]["output"])
