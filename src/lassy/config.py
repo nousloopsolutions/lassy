@@ -60,6 +60,11 @@ class SecurityConfig(BaseModel):
             )
         return v
 
+    @field_validator("allowed_gateway_hosts")
+    @classmethod
+    def _normalize_allowed_gateway_hosts(cls, v: list[str]) -> list[str]:
+        return [host.strip().lower() for host in v if host.strip()]
+
 
 class InferenceConfig(BaseModel):
     """Inference mode: local Ollama or authenticated gateway."""
@@ -104,14 +109,24 @@ class ResolvedConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_endpoints(self) -> ResolvedConfig:
-        ollama_host = urlparse(self.ollama.url).hostname or ""
+        ollama_parsed = urlparse(self.ollama.url)
+        if ollama_parsed.scheme not in {"http", "https"}:
+            raise ValueError("ollama URL must use http or https scheme")
+        ollama_host = ollama_parsed.hostname or ""
         if ollama_host not in _LOOPBACK_HOSTS:
             raise ValueError(
                 "raw Ollama exposure is prohibited; ollama URL must be loopback"
             )
         if self.gateway is not None:
-            gw_host = urlparse(self.gateway.url).hostname or ""
-            allowed = _LOOPBACK_HOSTS | set(self.security.allowed_gateway_hosts)
+            gw_parsed = urlparse(self.gateway.url)
+            if gw_parsed.scheme not in {"http", "https"}:
+                raise ValueError("gateway URL must use http or https scheme")
+            gw_host = gw_parsed.hostname or ""
+            allowed = _LOOPBACK_HOSTS | {
+                host.strip().lower()
+                for host in self.security.allowed_gateway_hosts
+                if host.strip()
+            }
             if gw_host not in allowed:
                 raise ValueError(
                     f"gateway host '{gw_host}' is not in the allowed list "
