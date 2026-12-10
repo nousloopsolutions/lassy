@@ -34,6 +34,7 @@ type JobRow = {
   output_truncated: number;
   idempotency_key: string | null;
   attempts: number;
+  attempt_required: number;
   evidence_sha256: string | null;
   verification_status: string;
 };
@@ -63,12 +64,21 @@ export class LassyJobQueue extends DurableObject<Env> {
         output_truncated INTEGER NOT NULL DEFAULT 0,
         idempotency_key TEXT UNIQUE,
         attempts INTEGER NOT NULL DEFAULT 0,
+        attempt_required INTEGER NOT NULL DEFAULT 0,
         evidence_sha256 TEXT,
         verification_status TEXT NOT NULL DEFAULT 'pending'
       );
       CREATE INDEX IF NOT EXISTS jobs_runner_status_created
         ON jobs(runner_id, status, created_at);
     `);
+    const columns = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(jobs)")
+      .toArray();
+    if (!columns.some((column) => column.name === "attempt_required")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE jobs ADD COLUMN attempt_required INTEGER NOT NULL DEFAULT 0",
+      );
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -97,7 +107,7 @@ export class LassyJobQueue extends DurableObject<Env> {
       }
       if (request.method === "POST" && url.pathname === "/claim") {
         const body = await readJson(request);
-        return this.claim(String(body.runner_id ?? ""));
+        return this.claim(String(body.runner_id ?? ""), body.supports_attempt === true);
       }
       if (request.method === "POST" && url.pathname === "/result") {
         return await this.finish(await readJson(request));
@@ -136,7 +146,7 @@ export class LassyJobQueue extends DurableObject<Env> {
     return json({ job: { id, status: "queued", created_at: createdAt } }, 201);
   }
 
-  private claim(runnerId: string): Response {
+  private claim(runnerId: string, supportsAttempt = false): Response {
     if (!RUNNER_RE.test(runnerId)) return json({ error: "invalid_runner_id" }, 400);
     let claimed: JobRow | undefined;
     this.ctx.storage.transactionSync(() => {
@@ -163,10 +173,15 @@ export class LassyJobQueue extends DurableObject<Env> {
         .toArray()[0];
       if (!candidate) return;
       const claimedAt = isoMicros(new Date());
+      // TEMPORARY 1-release compatibility window: un-upgraded runners omit supports_attempt
+      // and keep attempt_required = 0; once opted in (1), it stays sticky for the job.
+      const attemptRequired = supportsAttempt ? 1 : candidate.attempt_required;
       this.ctx.storage.sql.exec(
-        `UPDATE jobs SET status = 'running', claimed_at = ?, attempts = attempts + 1
+        `UPDATE jobs SET status = 'running', claimed_at = ?, attempts = attempts + 1,
+         attempt_required = ?
          WHERE id = ? AND status = 'queued'`,
         claimedAt,
+        attemptRequired,
         candidate.id,
       );
       claimed = {
@@ -174,6 +189,7 @@ export class LassyJobQueue extends DurableObject<Env> {
         status: "running",
         claimed_at: claimedAt,
         attempts: candidate.attempts + 1,
+        attempt_required: attemptRequired,
       };
     });
     return claimed ? json(claimed) : new Response(null, { status: 204 });
@@ -201,6 +217,11 @@ export class LassyJobQueue extends DurableObject<Env> {
       .toArray()[0];
     if (!existing) return json({ error: "job_not_found" }, 404);
     if (existing.runner_id !== runnerId) return json({ error: "runner_mismatch" }, 403);
+    // Enforce echoed attempt when claimed by an attempt-aware runner;
+    // omitting attempt when attempt_required === 0 is a temporary 1-release compatibility window.
+    if (existing.attempt_required === 1 && attempt === undefined) {
+      return json({ error: "invalid_attempt" }, 400);
+    }
     if (["succeeded", "failed", "rejected"].includes(existing.status)) {
       if (attempt !== undefined && attempt !== existing.attempts) {
         return json(
@@ -306,7 +327,7 @@ export default {
         const row = (await response.json()) as JobRow;
         const issuedAt = isoMicros(new Date());
         const expiresAt = isoMicros(new Date(Date.now() + 5 * 60_000));
-        const envelope = {
+        const envelope: Record<string, unknown> = {
           id: row.id,
           kind: row.kind,
           workspace: row.workspace,
@@ -315,6 +336,9 @@ export default {
           expires_at: expiresAt,
           nonce: crypto.randomUUID().replaceAll("-", ""),
         };
+        if (row.attempt_required === 1) {
+          envelope.attempts = row.attempts;
+        }
         return json({
           ...envelope,
           signature: await signObject(envelope, secret),

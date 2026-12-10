@@ -52,7 +52,7 @@ class Runner:
         response = self.client.post(
             f"{self.control_url}/runner/claim",
             headers={"Authorization": f"Bearer {self.secret}"},
-            json={"runner_id": self.runner_id},
+            json={"runner_id": self.runner_id, "supports_attempt": True},
         )
         if response.status_code == 204:
             return False
@@ -76,21 +76,34 @@ class Runner:
                 exit_code=execution.exit_code,
                 output=execution.output,
                 output_truncated=execution.truncated,
+                attempt=job.attempts,
             ).signed(self.secret)
         except Exception as exc:
-            job_id = str(raw.get("id", "invalid-job"))[:80]
+            job_id = (
+                str(raw.get("id", "invalid-job"))[:80]
+                if isinstance(raw, dict)
+                else "invalid-job"
+            )
+            raw_attempt = raw.get("attempts") if isinstance(raw, dict) else None
+            attempt = (
+                raw_attempt
+                if type(raw_attempt) is int
+                and not isinstance(raw_attempt, bool)
+                and raw_attempt >= 1
+                else None
+            )
             result = JobResult(
                 job_id=job_id,
                 runner_id=self.runner_id,
                 status="rejected",
                 started_at=started,
                 finished_at=datetime.now(UTC),
+                attempt=attempt,
                 output=f"{type(exc).__name__}: {exc}",
             ).signed(self.secret)
-        self.audit.append(result.model_dump(mode="json"))
-        self._write_json_atomic(
-            self.pending_result_path, result.model_dump(mode="json")
-        )
+        payload = result.wire_payload()
+        self.audit.append(payload)
+        self._write_json_atomic(self.pending_result_path, payload)
         self._flush_pending_result()
         return True
 
