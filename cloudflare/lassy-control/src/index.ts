@@ -107,7 +107,13 @@ export class LassyJobQueue extends DurableObject<Env> {
       }
       if (request.method === "POST" && url.pathname === "/claim") {
         const body = await readJson(request);
-        return this.claim(String(body.runner_id ?? ""), body.supports_attempt === true);
+        if (typeof body.runner_id !== "string") {
+          return json({ error: "invalid_runner_id" }, 400);
+        }
+        if (body.supports_attempt !== undefined && typeof body.supports_attempt !== "boolean") {
+          return json({ error: "invalid_supports_attempt" }, 400);
+        }
+        return this.claim(body.runner_id, body.supports_attempt === true);
       }
       if (request.method === "POST" && url.pathname === "/result") {
         return await this.finish(await readJson(request));
@@ -116,7 +122,10 @@ export class LassyJobQueue extends DurableObject<Env> {
       if (match && request.method === "GET" && !match[2]) return this.get(match[1]);
       if (match && request.method === "POST" && match[2]) return this.cancel(match[1]);
       return json({ error: "not_found" }, 404);
-    } catch {
+    } catch (err) {
+      if (err instanceof RequestError) {
+        return json({ error: err.code }, err.status);
+      }
       return json({ error: "invalid_request" }, 400);
     }
   }
@@ -196,21 +205,47 @@ export class LassyJobQueue extends DurableObject<Env> {
   }
 
   private async finish(body: Record<string, unknown>): Promise<Response> {
-    const jobId = String(body.job_id ?? "");
-    const runnerId = String(body.runner_id ?? "");
-    const status = String(body.status ?? "") as JobStatus;
+    if (typeof body.job_id !== "string" || typeof body.runner_id !== "string") {
+      return json({ error: "invalid_result" }, 400);
+    }
+    const jobId = body.job_id;
+    const runnerId = body.runner_id;
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(jobId) || !RUNNER_RE.test(runnerId)) {
       return json({ error: "invalid_result" }, 400);
     }
-    if (!new Set(["succeeded", "failed", "rejected"]).has(status)) {
+    if (
+      typeof body.status !== "string" ||
+      !new Set(["succeeded", "failed", "rejected"]).has(body.status)
+    ) {
       return json({ error: "invalid_result_status" }, 400);
     }
+    const status = body.status as JobStatus;
     const attempt = body.attempt;
     if (
       attempt !== undefined &&
-      (typeof attempt !== "number" || !Number.isInteger(attempt) || attempt < 1)
+      (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1)
     ) {
       return json({ error: "invalid_attempt" }, 400);
+    }
+    const rawOutput = body.output;
+    if (rawOutput !== undefined && typeof rawOutput !== "string") {
+      return json({ error: "invalid_result" }, 400);
+    }
+    const rawExitCode = body.exit_code;
+    if (
+      rawExitCode !== undefined &&
+      rawExitCode !== null &&
+      (typeof rawExitCode !== "number" || !Number.isSafeInteger(rawExitCode))
+    ) {
+      return json({ error: "invalid_result" }, 400);
+    }
+    const rawOutputTruncated = body.output_truncated;
+    if (rawOutputTruncated !== undefined && typeof rawOutputTruncated !== "boolean") {
+      return json({ error: "invalid_result" }, 400);
+    }
+    const rawFinishedAt = body.finished_at;
+    if (rawFinishedAt !== undefined && typeof rawFinishedAt !== "string") {
+      return json({ error: "invalid_result" }, 400);
     }
     const existing = this.ctx.storage.sql
       .exec<JobRow>("SELECT * FROM jobs WHERE id = ?", jobId)
@@ -240,9 +275,9 @@ export class LassyJobQueue extends DurableObject<Env> {
         409,
       );
     }
-    const output = String(body.output ?? "").slice(0, 32_000);
-    const exitCode = typeof body.exit_code === "number" ? body.exit_code : null;
-    const finishedAt = String(body.finished_at ?? isoMicros(new Date()));
+    const output = (rawOutput ?? "").slice(0, 32_000);
+    const exitCode = rawExitCode ?? null;
+    const finishedAt = rawFinishedAt ?? isoMicros(new Date());
     const evidenceSha256 = await sha256(output);
     const verificationStatus =
       status !== "succeeded"
@@ -258,7 +293,7 @@ export class LassyJobQueue extends DurableObject<Env> {
       finishedAt,
       exitCode,
       output,
-      body.output_truncated === true ? 1 : 0,
+      rawOutputTruncated === true ? 1 : 0,
       evidenceSha256,
       verificationStatus,
       jobId,
@@ -302,7 +337,7 @@ export default {
       if (raw === null) return json({ error: "request_too_large" }, 413);
       let parsed: unknown;
       try {
-        parsed = JSON.parse(raw || "{}");
+        parsed = JSON.parse(raw);
       } catch {
         return json({ error: "invalid_json" }, 400);
       }
@@ -316,6 +351,9 @@ export default {
         return json({ error: "unauthorized" }, 401);
       }
       if (url.pathname === "/runner/claim" && request.method === "POST") {
+        if (body.supports_attempt !== undefined && typeof body.supports_attempt !== "boolean") {
+          return json({ error: "invalid_supports_attempt" }, 400);
+        }
         const response = await queue.fetch(
           new Request("https://internal/claim", {
             method: "POST",
@@ -345,7 +383,7 @@ export default {
         });
       }
       if (url.pathname === "/runner/result" && request.method === "POST") {
-        const signature = String(body.signature ?? "");
+        const signature = typeof body.signature === "string" ? body.signature : "";
         const unsigned = { ...body };
         delete unsigned.signature;
         if (!(await verifyObject(unsigned, signature, secret))) {
@@ -373,13 +411,36 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export function validateCreateJob(body: Record<string, unknown>) {
-  const kind = String(body.kind ?? "");
-  const runnerId = String(body.runner_id ?? "");
-  const workspace = body.workspace == null ? null : String(body.workspace);
-  const prompt = body.prompt == null ? null : String(body.prompt);
-  const idempotencyKey = body.idempotency_key == null ? null : String(body.idempotency_key);
-  if (!JOB_KINDS.has(kind)) throw new Error("unsupported_job_kind");
-  if (!RUNNER_RE.test(runnerId)) throw new Error("invalid_runner_id");
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("invalid_request");
+  }
+  if (typeof body.kind !== "string" || !JOB_KINDS.has(body.kind)) {
+    throw new Error("unsupported_job_kind");
+  }
+  const kind = body.kind;
+  if (typeof body.runner_id !== "string" || !RUNNER_RE.test(body.runner_id)) {
+    throw new Error("invalid_runner_id");
+  }
+  const runnerId = body.runner_id;
+  const rawWorkspace = body.workspace;
+  if (rawWorkspace !== undefined && rawWorkspace !== null && typeof rawWorkspace !== "string") {
+    throw new Error(kind === "health" ? "health_has_no_workspace" : "registered_workspace_required");
+  }
+  const workspace = rawWorkspace ?? null;
+  const rawPrompt = body.prompt;
+  if (rawPrompt !== undefined && rawPrompt !== null && typeof rawPrompt !== "string") {
+    throw new Error(kind === "opencode_review" ? "review_prompt_required" : "prompt_not_allowed");
+  }
+  const prompt = rawPrompt ?? null;
+  const rawIdempotencyKey = body.idempotency_key;
+  if (
+    rawIdempotencyKey !== undefined &&
+    rawIdempotencyKey !== null &&
+    typeof rawIdempotencyKey !== "string"
+  ) {
+    throw new Error("invalid_idempotency_key");
+  }
+  const idempotencyKey = rawIdempotencyKey ?? null;
   if (kind !== "health" && (!workspace || !WORKSPACE_RE.test(workspace))) {
     throw new Error("registered_workspace_required");
   }
@@ -511,12 +572,28 @@ async function readBounded(request: Request, limit: number): Promise<string | nu
   return new TextDecoder().decode(all);
 }
 
+class RequestError extends Error {
+  constructor(
+    readonly code: string,
+    readonly status: number,
+  ) {
+    super(code);
+  }
+}
+
 async function readJson(request: Request): Promise<Record<string, unknown>> {
-  const length = Number(request.headers.get("Content-Length") ?? 0);
-  if (length > 64_000) throw new Error("request_too_large");
-  const text = await request.text();
-  if (text.length > 64_000) throw new Error("request_too_large");
-  return JSON.parse(text) as Record<string, unknown>;
+  const raw = await readBounded(request, MAX_BODY);
+  if (raw === null) throw new RequestError("request_too_large", 413);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new RequestError("invalid_json", 400);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RequestError("invalid_json", 400);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 async function sha256(value: string): Promise<string> {
