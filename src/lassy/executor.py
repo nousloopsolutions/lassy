@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Literal
 
 from lassy.protocol import JobEnvelope
 from lassy.workspaces import WorkspaceRegistry
@@ -19,6 +19,8 @@ from lassy.workspaces import WorkspaceRegistry
 
 MAX_OUTPUT_BYTES = 32_000
 _READ_CHUNK_SIZE = 4096
+OutputCapMode = Literal["kill", "drain"]
+_OUTPUT_CAP_MODES = frozenset({"kill", "drain"})
 
 # Child processes run repo code or a model, so they get an allowlisted
 # environment instead of a copy of ours. Anything starting with LASSY_
@@ -56,8 +58,14 @@ class ExecutionResult:
 
 
 class JobExecutor:
-    def __init__(self, registry: WorkspaceRegistry) -> None:
+    def __init__(
+        self,
+        registry: WorkspaceRegistry,
+        *,
+        output_cap_mode: OutputCapMode = "kill",
+    ) -> None:
         self.registry = registry
+        self.output_cap_mode: OutputCapMode = _validate_output_cap_mode(output_cap_mode)
         self.git = _require_executable("git")
         self.uv = _require_executable("uv")
         self.opencode = shutil.which("opencode")
@@ -119,7 +127,15 @@ class JobExecutor:
         *,
         env: dict[str, str] | None = None,
         timeout: float = 600,
+        output_cap_mode: OutputCapMode | None = None,
     ) -> ExecutionResult:
+        mode = _validate_output_cap_mode(
+            getattr(self, "output_cap_mode", "kill")
+            if output_cap_mode is None
+            else output_cap_mode
+        )
+        kill_on_cap = mode == "kill"
+
         process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -144,26 +160,32 @@ class JobExecutor:
 
         def _read_stream(stream: IO[bytes], target: bytearray) -> None:
             nonlocal total_bytes, limit_exceeded, open_streams
+            draining = False
             try:
                 while True:
                     with cond:
-                        if stop_reading or limit_exceeded:
+                        if stop_reading or (kill_on_cap and limit_exceeded):
                             break
+                        draining = limit_exceeded
                     chunk = stream.read(_READ_CHUNK_SIZE)
                     if not chunk:
                         break
+                    if draining:
+                        continue
                     with cond:
-                        if stop_reading or limit_exceeded:
+                        if stop_reading or (kill_on_cap and limit_exceeded):
                             break
-                        remaining = max_capture - total_bytes
-                        if remaining > 0:
-                            take = chunk[:remaining]
-                            target.extend(take)
-                            total_bytes += len(take)
-                        if total_bytes >= max_capture:
-                            limit_exceeded = True
-                            cond.notify_all()
-                            break
+                        if not limit_exceeded:
+                            remaining = max_capture - total_bytes
+                            if remaining > 0:
+                                take = chunk[:remaining]
+                                target.extend(take)
+                                total_bytes += len(take)
+                            if total_bytes >= max_capture:
+                                limit_exceeded = True
+                                if kill_on_cap:
+                                    cond.notify_all()
+                                    break
             finally:
                 try:
                     stream.close()
@@ -187,17 +209,17 @@ class JobExecutor:
         timed_out = False
         try:
             with cond:
-                while open_streams > 0 and not limit_exceeded:
+                while open_streams > 0 and not (kill_on_cap and limit_exceeded):
                     remaining_time = deadline - time.monotonic()
                     if remaining_time <= 0:
                         timed_out = True
                         stop_reading = True
                         break
                     cond.wait(timeout=remaining_time)
-                if limit_exceeded:
+                if kill_on_cap and limit_exceeded:
                     stop_reading = True
 
-            if limit_exceeded or timed_out:
+            if (kill_on_cap and limit_exceeded) or timed_out:
                 _terminate_process_group(process)
                 returncode = process.wait()
                 stdout_thread.join(timeout=1.0)
@@ -233,7 +255,7 @@ class JobExecutor:
                 raise subprocess.TimeoutExpired(command, timeout, output=out_text, stderr=err_text)
             stdout_buf.extend(stderr_buf)
             combined, truncated = _decode_bounded(bytes(stdout_buf), MAX_OUTPUT_BYTES)
-            killed_at_output_cap = bool(limit_exceeded and returncode != 0)
+            killed_at_output_cap = bool(kill_on_cap and limit_exceeded and returncode != 0)
         return ExecutionResult(
             returncode,
             combined,
@@ -284,6 +306,12 @@ def _decode_bounded(raw: bytes, limit: int) -> tuple[str, bool]:
             end -= 1
         text = encoded[:end].decode("utf-8")
     return text, truncated
+
+
+def _validate_output_cap_mode(mode: str) -> OutputCapMode:
+    if mode not in _OUTPUT_CAP_MODES:
+        raise ValueError(f"unsupported output_cap_mode: {mode!r}; expected 'kill' or 'drain'")
+    return mode  # type: ignore[return-value]
 
 
 def _require_executable(name: str) -> str:
