@@ -52,6 +52,7 @@ class ExecutionResult:
     exit_code: int
     output: str
     truncated: bool
+    killed_at_output_cap: bool = False
 
 
 class JobExecutor:
@@ -232,7 +233,13 @@ class JobExecutor:
                 raise subprocess.TimeoutExpired(command, timeout, output=out_text, stderr=err_text)
             stdout_buf.extend(stderr_buf)
             combined, truncated = _decode_bounded(bytes(stdout_buf), MAX_OUTPUT_BYTES)
-        return ExecutionResult(returncode, combined, truncated)
+            killed_at_output_cap = bool(limit_exceeded and returncode != 0)
+        return ExecutionResult(
+            returncode,
+            combined,
+            truncated,
+            killed_at_output_cap=killed_at_output_cap,
+        )
 
 
 def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
