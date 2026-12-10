@@ -135,14 +135,16 @@ class JobExecutor:
         max_capture = MAX_OUTPUT_BYTES + 1
         stdout_buf = bytearray()
         stderr_buf = bytearray()
+        stdout_eof = False
+        stderr_eof = False
         total_bytes = 0
         limit_exceeded = False
         stop_reading = False
         open_streams = 2
         cond = threading.Condition()
 
-        def _read_stream(stream: IO[bytes], target: bytearray) -> None:
-            nonlocal total_bytes, limit_exceeded, open_streams
+        def _read_stream(stream: IO[bytes], target: bytearray, *, is_stdout: bool) -> None:
+            nonlocal total_bytes, limit_exceeded, open_streams, stdout_eof, stderr_eof
             try:
                 while True:
                     with cond:
@@ -150,6 +152,12 @@ class JobExecutor:
                             break
                     chunk = stream.read(_READ_CHUNK_SIZE)
                     if not chunk:
+                        with cond:
+                            if not stop_reading and not limit_exceeded:
+                                if is_stdout:
+                                    stdout_eof = True
+                                else:
+                                    stderr_eof = True
                         break
                     with cond:
                         if stop_reading or limit_exceeded:
@@ -174,10 +182,16 @@ class JobExecutor:
                         cond.notify_all()
 
         stdout_thread = threading.Thread(
-            target=_read_stream, args=(process.stdout, stdout_buf), daemon=True
+            target=_read_stream,
+            args=(process.stdout, stdout_buf),
+            kwargs={"is_stdout": True},
+            daemon=True,
         )
         stderr_thread = threading.Thread(
-            target=_read_stream, args=(process.stderr, stderr_buf), daemon=True
+            target=_read_stream,
+            args=(process.stderr, stderr_buf),
+            kwargs={"is_stdout": False},
+            daemon=True,
         )
         stdout_thread.start()
         stderr_thread.start()
@@ -227,11 +241,22 @@ class JobExecutor:
 
         with cond:
             if timed_out:
-                out_text, _ = _decode_bounded(bytes(stdout_buf), MAX_OUTPUT_BYTES)
-                err_text, _ = _decode_bounded(bytes(stderr_buf), MAX_OUTPUT_BYTES)
+                out_text, _ = _bound_utf8_text(
+                    _decode_stream(bytes(stdout_buf), reached_eof=stdout_eof),
+                    MAX_OUTPUT_BYTES,
+                )
+                err_text, _ = _bound_utf8_text(
+                    _decode_stream(bytes(stderr_buf), reached_eof=stderr_eof),
+                    MAX_OUTPUT_BYTES,
+                )
                 raise subprocess.TimeoutExpired(command, timeout, output=out_text, stderr=err_text)
-            stdout_buf.extend(stderr_buf)
-            combined, truncated = _decode_bounded(bytes(stdout_buf), MAX_OUTPUT_BYTES)
+            out_text = _decode_stream(bytes(stdout_buf), reached_eof=stdout_eof)
+            err_text = _decode_stream(bytes(stderr_buf), reached_eof=stderr_eof)
+            combined, truncated = _bound_utf8_text(
+                out_text + err_text,
+                MAX_OUTPUT_BYTES,
+                truncated=limit_exceeded,
+            )
         return ExecutionResult(returncode, combined, truncated)
 
 
@@ -249,33 +274,36 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def _decode_bounded(raw: bytes, limit: int) -> tuple[str, bool]:
-    truncated = len(raw) > limit
-    chunk = raw[:limit]
-    if truncated and chunk:
-        # Avoid turning a valid multi-byte UTF-8 sequence split at `limit`
-        # into a trailing U+FFFD replacement character.
-        pos = len(chunk)
-        while pos > 0 and len(chunk) - pos < 3 and (chunk[pos - 1] & 0xC0) == 0x80:
-            pos -= 1
-        if pos > 0:
-            lead = chunk[pos - 1]
-            expected_len = (
-                2 if 0xC2 <= lead <= 0xDF
-                else 3 if 0xE0 <= lead <= 0xEF
-                else 4 if 0xF0 <= lead <= 0xF4
-                else 1
-            )
-            if len(chunk) - (pos - 1) < expected_len:
-                chunk = chunk[: pos - 1]
-    text = chunk.decode("utf-8", errors="replace")
+def _strip_incomplete_utf8_tail(raw: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 byte sequence without stripping invalid single bytes."""
+    if not raw:
+        return raw
+    pos = len(raw)
+    while pos > 0 and len(raw) - pos < 3 and (raw[pos - 1] & 0xC0) == 0x80:
+        pos -= 1
+    if pos > 0:
+        lead = raw[pos - 1]
+        expected_len = (
+            2 if 0xC2 <= lead <= 0xDF
+            else 3 if 0xE0 <= lead <= 0xEF
+            else 4 if 0xF0 <= lead <= 0xF4
+            else 1
+        )
+        if len(raw) - (pos - 1) < expected_len:
+            return raw[: pos - 1]
+    return raw
+
+
+def _decode_stream(raw: bytes, *, reached_eof: bool) -> str:
+    chunk = raw if reached_eof else _strip_incomplete_utf8_tail(raw)
+    return chunk.decode("utf-8", errors="replace")
+
+
+def _bound_utf8_text(text: str, limit: int, *, truncated: bool = False) -> tuple[str, bool]:
     encoded = text.encode("utf-8")
     if len(encoded) > limit:
         truncated = True
-        end = limit
-        while end > 0 and (encoded[end] & 0xC0) == 0x80:
-            end -= 1
-        text = encoded[:end].decode("utf-8")
+        text = _strip_incomplete_utf8_tail(encoded[:limit]).decode("utf-8")
     return text, truncated
 
 
