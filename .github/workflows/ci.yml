@@ -27,10 +27,12 @@ jobs:
           python-version: "3.12"
       - name: Set up uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - name: Install locked dependencies
+        run: uv sync --locked --all-extras --dev
       - name: Lint
-        run: uv run --extra dev ruff check src tests
+        run: uv run ruff check .
       - name: Test
-        run: uv run --extra dev pytest -q
+        run: uv run pytest -q
 
   cloudflare-control:
     name: Cloudflare control tests and dry run
