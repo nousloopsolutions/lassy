@@ -11,6 +11,14 @@ const JOB_KINDS = new Set([
 const WORKSPACE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const RUNNER_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
+/**
+ * Target removal date for the temporary 1-release attempt compatibility window:
+ * allows un-upgraded runners omitting `supports_attempt` (keeping `attempt_required = 0`)
+ * to omit `attempt` on `/runner/result`. Remove this window once all deployed runners
+ * send `supports_attempt: true`.
+ */
+export const ATTEMPT_COMPAT_WINDOW_REMOVAL_DATE = "2027-01-31";
+
 type JobStatus =
   | "queued"
   | "running"
@@ -173,8 +181,9 @@ export class LassyJobQueue extends DurableObject<Env> {
         .toArray()[0];
       if (!candidate) return;
       const claimedAt = isoMicros(new Date());
-      // TEMPORARY 1-release compatibility window: un-upgraded runners omit supports_attempt
-      // and keep attempt_required = 0; once opted in (1), it stays sticky for the job.
+      // TEMPORARY 1-release compatibility window (remove after ATTEMPT_COMPAT_WINDOW_REMOVAL_DATE):
+      // un-upgraded runners omit supports_attempt and keep attempt_required = 0; once opted in (1),
+      // it stays sticky for the job.
       const attemptRequired = supportsAttempt ? 1 : candidate.attempt_required;
       this.ctx.storage.sql.exec(
         `UPDATE jobs SET status = 'running', claimed_at = ?, attempts = attempts + 1,
@@ -218,7 +227,8 @@ export class LassyJobQueue extends DurableObject<Env> {
     if (!existing) return json({ error: "job_not_found" }, 404);
     if (existing.runner_id !== runnerId) return json({ error: "runner_mismatch" }, 403);
     // Enforce echoed attempt when claimed by an attempt-aware runner;
-    // omitting attempt when attempt_required === 0 is a temporary 1-release compatibility window.
+    // omitting attempt when attempt_required === 0 is a temporary 1-release compatibility window
+    // (remove after ATTEMPT_COMPAT_WINDOW_REMOVAL_DATE).
     if (existing.attempt_required === 1 && attempt === undefined) {
       return json({ error: "invalid_attempt" }, 400);
     }
