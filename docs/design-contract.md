@@ -203,7 +203,7 @@ lassy/
     └── ci.yml
 ```
 
-Planned Release 1 paths **not yet present** in the repository include `compatibility/`, `installer/`, `integrations/`, the remaining planned `src/lassy/` modules (`capabilities.py`, `diagnostics.py`, `evidence.py`, `health.py`, `installer.py`, `maintenance.py`, `paths.py`, `planner.py`, `repair.py`, `release.py`, `reports.py`, `state.py`, `subprocesses.py`, `update.py`, `verify.py`), platform lifecycle scripts (`bootstrap-*`, `launch-*`, `stop-*`), `tests/integration/`, `tests/smoke/`, `docs/{architecture,security-model,model-benchmark,operations}.md`, `docs/adr/`, `.github/workflows/{intel-mac,release}.yml`, and `config/profiles/macos-apple-client.yaml`.
+Planned Release 1 paths **not yet present** in the repository include `compatibility/`, `installer/`, `integrations/`, the remaining planned `src/lassy/` modules (`capabilities.py`, `diagnostics.py`, `evidence.py`, `health.py`, `installer.py`, `maintenance.py`, `paths.py`, `planner.py`, `repair.py`, `release.py`, `reports.py`, `state.py`, `subprocesses.py`, `update.py`, `verify.py`), platform lifecycle scripts (`bootstrap-*`, `launch-*`, `stop-*`), `tests/integration/`, `tests/smoke/`, `docs/{architecture,security-model,model-benchmark,operations}.md`, `docs/adr/`, and `.github/workflows/{intel-mac,release}.yml`.
 
 Runtime data paths are not yet auto-resolved to platform-native user-data directories; the runner CLI requires `--data-dir` explicitly (`config/defaults.yaml` sets `data_dir: null`), and `.gitignore` ignores `runtime/`, `reports/private/`, `artifacts/private/`, `*.pid`, and `*.log` (while runner state files `audit.jsonl`, `seen-jobs.json`, `pending-result.json`, and `runner-secret.dpapi` live under the caller-supplied `--data-dir`).
 
