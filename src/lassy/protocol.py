@@ -25,7 +25,15 @@ class JobEnvelope(BaseModel):
     issued_at: datetime
     expires_at: datetime
     nonce: str = Field(min_length=16, max_length=128)
+    attempts: int | None = Field(default=None, ge=1)
     signature: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("attempts", mode="before")
+    @classmethod
+    def _validate_attempts_int(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError("attempts must be an integer")
+        return value
 
     @field_validator("issued_at", "expires_at")
     @classmethod
@@ -36,6 +44,8 @@ class JobEnvelope(BaseModel):
 
     def signing_payload(self) -> bytes:
         data = self.model_dump(mode="json", exclude={"signature"})
+        if data.get("attempts") is None:
+            data.pop("attempts", None)
         return canonical_json(data)
 
     def verify(self, secret: str, *, now: datetime | None = None) -> None:
@@ -67,10 +77,27 @@ class JobResult(BaseModel):
     exit_code: int | None = None
     output: str = Field(max_length=32000)
     output_truncated: bool = False
+    attempt: int | None = Field(default=None, ge=1)
     signature: str = ""
 
+    @field_validator("attempt", mode="before")
+    @classmethod
+    def _validate_attempt_int(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError("attempt must be an integer")
+        return value
+
     def signing_payload(self) -> bytes:
-        return canonical_json(self.model_dump(mode="json", exclude={"signature"}))
+        data = self.model_dump(mode="json", exclude={"signature"})
+        if data.get("attempt") is None:
+            data.pop("attempt", None)
+        return canonical_json(data)
+
+    def wire_payload(self) -> dict[str, Any]:
+        data = self.model_dump(mode="json")
+        if data.get("attempt") is None:
+            data.pop("attempt", None)
+        return data
 
     def signed(self, secret: str) -> JobResult:
         return self.model_copy(update={"signature": sign_bytes(self.signing_payload(), secret)})
