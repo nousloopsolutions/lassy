@@ -44,12 +44,27 @@ if ($null -ne $existingTask) {
 & $uv pip install --python $python $resolvedRepo
 if ($LASTEXITCODE -ne 0) { throw "Failed to install LASSY into its managed environment." }
 
+function Format-ScheduledTaskArgument {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Value
+    )
+
+    if ($Value -match '[\r\n\0]') {
+        throw "Scheduled task argument cannot contain control characters."
+    }
+
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
 $arguments = @(
     "runner",
-    "--control-url", ('"' + $ControlUrl + '"'),
-    "--runner-id", ('"' + $RunnerId + '"'),
-    "--workspace-config", ('"' + $resolvedWorkspaceConfig + '"'),
-    "--data-dir", ('"' + $resolvedDataDir + '"')
+    "--control-url", (Format-ScheduledTaskArgument $ControlUrl),
+    "--runner-id", (Format-ScheduledTaskArgument $RunnerId),
+    "--workspace-config", (Format-ScheduledTaskArgument $resolvedWorkspaceConfig),
+    "--data-dir", (Format-ScheduledTaskArgument $resolvedDataDir)
 ) -join " "
 
 $action = New-ScheduledTaskAction -Execute $lassy -Argument $arguments -WorkingDirectory $resolvedRepo
