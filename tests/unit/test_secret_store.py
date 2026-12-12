@@ -102,6 +102,7 @@ def test_secret_store_set_restricts_acl_with_icacls_on_windows(monkeypatch, tmp_
     monkeypatch.setattr(ss.os, "name", "nt")
     monkeypatch.setenv("USERNAME", "runner_svc")
     monkeypatch.setenv("USERDOMAIN", "WORKGROUP")
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
     monkeypatch.setattr(ss, "_protect", lambda value: b"dpapi:" + value)
 
     chmod_calls: list[tuple[object, int]] = []
@@ -120,7 +121,7 @@ def test_secret_store_set_restricts_acl_with_icacls_on_windows(monkeypatch, tmp_
     assert chmod_calls == []
     assert icacls_calls == [
         [
-            "icacls",
+            "C:\\Windows\\System32\\icacls.exe",
             str(tmp_path / "runner-secret.tmp"),
             "/inheritance:r",
             "/grant:r",
@@ -358,6 +359,7 @@ def test_secret_store_set_cleans_up_temp_on_icacls_failure(monkeypatch, tmp_path
     monkeypatch.setattr(ss.os, "name", "nt")
     monkeypatch.setenv("USERNAME", "runner_svc")
     monkeypatch.delenv("USERDOMAIN", raising=False)
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
     monkeypatch.setattr(ss, "_protect", lambda value: b"dpapi:" + value)
 
     def fail_run(cmd, **kwargs):
@@ -421,3 +423,55 @@ def test_dpapi_frees_buffer_on_read_error_and_raises_on_win_failure(monkeypatch)
     with pytest.raises(RuntimeError, match="copy failed"):
         ss._crypt_protect(b"secret")
     assert len(freed) == 1
+
+
+def test_secret_store_icacls_uses_absolute_system32_path(monkeypatch, tmp_path) -> None:
+    import ntpath
+    import subprocess
+
+    import lassy.secret_store as ss
+
+    monkeypatch.setattr(ss.os, "name", "nt")
+    monkeypatch.setenv("USERNAME", "runner_svc")
+    monkeypatch.setenv("USERDOMAIN", "WORKGROUP")
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setattr(ss, "_protect", lambda value: b"dpapi:" + value)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ss.RunnerSecretStore(tmp_path).set("s" * 32)
+
+    assert len(calls) == 1
+    assert calls[0][0] == ntpath.join("C:\\Windows", "System32", "icacls.exe")
+    assert ntpath.isabs(calls[0][0])
+
+
+def test_secret_store_icacls_refuses_path_lookup_without_system_root(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    import pytest
+
+    import lassy.secret_store as ss
+
+    monkeypatch.setattr(ss.os, "name", "nt")
+    monkeypatch.setenv("USERNAME", "runner_svc")
+    monkeypatch.delenv("USERDOMAIN", raising=False)
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    monkeypatch.delenv("windir", raising=False)
+    monkeypatch.delenv("WINDIR", raising=False)
+    monkeypatch.setattr(ss, "_protect", lambda value: b"dpapi:" + value)
+
+    def must_not_run(cmd, **kwargs):
+        raise AssertionError(f"icacls must not be started without an absolute path: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", must_not_run)
+    with pytest.raises(OSError, match="SystemRoot"):
+        ss.RunnerSecretStore(tmp_path).set("s" * 32)
+    assert not (tmp_path / "runner-secret.tmp").exists()
+    assert not (tmp_path / "runner-secret.dpapi").exists()

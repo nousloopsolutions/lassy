@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import ntpath
 import os
 import subprocess
 from ctypes import wintypes
@@ -51,6 +52,16 @@ def fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
 
 
+def _icacls_executable() -> str:
+    system_root = (os.environ.get("SystemRoot") or os.environ.get("windir") or "").strip()
+    if not system_root:
+        raise OSError(
+            "SystemRoot environment variable is required to locate icacls.exe; "
+            "refusing to look it up on PATH"
+        )
+    return ntpath.join(system_root, "System32", "icacls.exe")
+
+
 def _restrict_file_permissions(path: Path) -> None:
     if os.name != "nt":
         os.chmod(path, 0o600)
@@ -60,9 +71,10 @@ def _restrict_file_permissions(path: Path) -> None:
         raise OSError("USERNAME environment variable is required to set Windows file ACLs")
     domain = os.environ.get("USERDOMAIN", "").strip()
     principal = f"{domain}\\{username}" if domain else username
+    icacls = _icacls_executable()
     result = subprocess.run(
         [
-            "icacls",
+            icacls,
             str(path),
             "/inheritance:r",
             "/grant:r",
