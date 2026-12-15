@@ -53,7 +53,8 @@ On the Cloudflare control plane, the `LassyJobQueue` Durable Object SQLite
 `jobs` table stores `id`, `kind`, `workspace`, `prompt`, `runner_id`, `status`,
 `created_at`, `claimed_at`, `finished_at`, `exit_code`, `output`,
 `output_truncated`, `idempotency_key`, `attempts`, `evidence_sha256`, and
-`verification_status` (`"failed"`, `"result_captured"` for succeeded
+`verification_status` (`"pending"` as the column default until a result is
+recorded or the job fails, `"failed"`, `"result_captured"` for succeeded
 `opencode_review` jobs, or `"mechanically_verified"` for other succeeded jobs);
 neither `agent` nor `model_alias` is stored.
 
